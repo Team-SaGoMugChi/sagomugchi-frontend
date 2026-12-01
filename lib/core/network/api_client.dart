@@ -1,4 +1,5 @@
 import 'package:dio/dio.dart';
+import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../config/app_config_provider.dart';
@@ -26,8 +27,13 @@ abstract interface class ApiClient {
 }
 
 /// Returns the bearer token to attach to requests, or null for none.
-/// Wired to the Firebase ID token once auth lands (Phase 1).
+/// 실서비스에서는 [firebaseIdToken] — AI 서버(app/core/auth.py)가 이 토큰을 확인한다.
 typedef AuthTokenProvider = Future<String?> Function();
+
+/// 로그인한 사용자의 Firebase ID 토큰. 로그아웃 상태면 null.
+/// 토큰은 1시간이면 만료되는데, `getIdToken()`이 만료됐으면 알아서 새로 받아 온다.
+Future<String?> firebaseIdToken() async =>
+    FirebaseAuth.instance.currentUser?.getIdToken();
 
 /// dio-backed [ApiClient]. Base URL comes from [AppConfig.apiBaseUrl];
 /// an optional [AuthTokenProvider] attaches `Authorization: Bearer <token>`.
@@ -50,7 +56,22 @@ class DioApiClient implements ApiClient {
       _dio.interceptors.add(
         InterceptorsWrapper(
           onRequest: (options, handler) async {
-            final token = await tokenProvider();
+            final String? token;
+            try {
+              token = await tokenProvider();
+            } catch (e) {
+              // 토큰 갱신은 네트워크가 필요하다 — 실패하면 네트워크 오류로 돌려
+              // 화면이 raw FirebaseAuthException 대신 [NetworkException]을 받게 한다.
+              handler.reject(
+                DioException(
+                  requestOptions: options,
+                  error: e,
+                  type: DioExceptionType.connectionError,
+                  message: 'Could not get auth token',
+                ),
+              );
+              return;
+            }
             if (token != null) {
               options.headers['Authorization'] = 'Bearer $token';
             }
@@ -131,9 +152,15 @@ class DioApiClient implements ApiClient {
 /// App-wide [ApiClient], pointed at [AppConfig.apiBaseUrl].
 ///
 /// Remote data sources read this instead of constructing their own client, so
-/// auth headers/logging stay in one place. The token provider is attached in
-/// Phase 1 (auth) by overriding or extending this provider.
+/// auth headers/logging stay in one place.
+///
+/// 요청마다 Firebase ID 토큰을 `Authorization: Bearer`로 붙인다. 서버가 토큰 없는
+/// 요청을 401로 막기 때문이다(영상 파일·썸네일·자막 GET은 플레이어가 직접 불러서 서버가
+/// 토큰 없이 열어 둠). 더미 모드(테스트)는 Firebase를 초기화하지 않으므로 붙이지 않는다.
 final apiClientProvider = Provider<ApiClient>((ref) {
   final config = ref.watch(appConfigProvider);
-  return DioApiClient(baseUrl: config.apiBaseUrl);
+  return DioApiClient(
+    baseUrl: config.apiBaseUrl,
+    tokenProvider: config.useDummyData ? null : firebaseIdToken,
+  );
 });
